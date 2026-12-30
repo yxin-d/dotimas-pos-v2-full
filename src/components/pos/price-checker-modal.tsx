@@ -6,6 +6,7 @@ import { formatPeso } from '@/lib/utils/currency'
 import { Scan, X, QrCode } from 'lucide-react'
 import { toast } from 'sonner'
 import Badge from '@/src/components/ui/badge'
+import { useCatalog } from '@/hooks/use-catalog'
 import type { Product } from '@/types/database'
 
 interface PriceCheckerModalProps {
@@ -16,22 +17,9 @@ export default function PriceCheckerModal({ onClose }: PriceCheckerModalProps) {
   const [scannerInput, setScannerInput] = useState('')
   const [scannedProduct, setScannedProduct] = useState<Product | null>(null)
   const [checking, setChecking] = useState(false)
-  const [clientReady, setClientReady] = useState(false)
-  const supabaseRef = useRef<any>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  // ─── Init Supabase ────────────────────────────────────────
-  useEffect(() => {
-    supabaseRef.current = createClient()
-    setClientReady(true)
-  }, [])
-
-  // ─── Auto-focus input ────────────────────────────────────
-  useEffect(() => {
-    if (clientReady && inputRef.current) {
-      inputRef.current.focus()
-    }
-  }, [clientReady])
+  useEffect(() => { inputRef.current?.focus() }, [])
 
   // ─── Handle price check ──────────────────────────────────
   const handlePriceCheck = async () => {
@@ -41,17 +29,13 @@ export default function PriceCheckerModal({ onClose }: PriceCheckerModalProps) {
       return
     }
 
-    if (!clientReady) {
-      toast.error('Client not ready')
-      return
-    }
-
     setChecking(true)
-    const { data, error } = await supabaseRef.current
-      .from('products')
-      .select('*')
-      .eq('barcode', barcode)
-      .maybeSingle()
+    // The POS already has the catalog in memory; only ask the database for a
+    // barcode it doesn't know (e.g. just added on another device).
+    const known = useCatalog.getState().index?.byBarcode.get(barcode)
+    const { data, error } = known
+      ? { data: known, error: null }
+      : await createClient().from('products').select('*').eq('barcode', barcode).maybeSingle()
 
     if (error) {
       toast.error('Error checking product')

@@ -3,6 +3,7 @@
 import { createClient } from '@/lib/supabase/server'
 import * as XLSX from 'xlsx'
 import { revalidatePath } from 'next/cache'
+import type { Product } from '@/types/database'
 
 // ------------------- CREATE / UPDATE (used by the quick-preview pane) -------------------
 
@@ -27,7 +28,19 @@ function generateSku(categoryName: string, name: string, volume?: string | null)
   return parts.filter(Boolean).join('-') || 'ITEM'
 }
 
-export async function createProduct(payload: ProductPayload, categoryName?: string) {
+// Errors are returned, not thrown — see the NOTE in pos/action.ts. A thrown
+// "duplicate barcode" reached staff only as a generic server error.
+type SaveResult = { product: Product | null; error: string | null }
+
+function saveError(error: { code?: string; message: string }): string {
+  if (error.code === '23505') {
+    if (error.message.includes('barcode')) return 'Another product already uses that barcode'
+    if (error.message.includes('sku')) return 'Another product already uses that SKU'
+  }
+  return error.message
+}
+
+export async function createProduct(payload: ProductPayload, categoryName?: string): Promise<SaveResult> {
   const supabase = await createClient()
 
   let sku = payload.sku
@@ -51,12 +64,12 @@ export async function createProduct(payload: ProductPayload, categoryName?: stri
     .select('*, product_categories(name)')
     .single()
 
-  if (error) throw new Error(error.message)
+  if (error) return { product: null, error: saveError(error) }
   revalidatePath('/products')
-  return data
+  return { product: data as Product, error: null }
 }
 
-export async function updateProduct(id: string, payload: ProductPayload) {
+export async function updateProduct(id: string, payload: ProductPayload): Promise<SaveResult> {
   const supabase = await createClient()
   const { data, error } = await supabase
     .from('products')
@@ -65,9 +78,9 @@ export async function updateProduct(id: string, payload: ProductPayload) {
     .select('*, product_categories(name)')
     .single()
 
-  if (error) throw new Error(error.message)
+  if (error) return { product: null, error: saveError(error) }
   revalidatePath('/products')
-  return data
+  return { product: data as Product, error: null }
 }
 
 // ------------------- DELETE -------------------
@@ -122,20 +135,18 @@ export async function batchEditProducts(rows: RowEdit[]): Promise<BatchEditResul
   let updated = 0
   const errors: string[] = []
 
-  for (const row of rows) {
-    const { error } = await supabase
-      .from('products')
-      .update({
-        price: row.price,
-        cost: row.cost,
-        barcode: row.barcode,
-        category_id: row.category_id,
-        is_active: row.is_active,
-      })
-      .eq('id', row.id)
-
-    if (error) errors.push(error.message)
-    else updated++
+  // A few at a time: one by one made a big edit wait on every round trip.
+  const AT_ONCE = 10
+  for (let i = 0; i < rows.length; i += AT_ONCE) {
+    const results = await Promise.all(
+      rows.slice(i, i + AT_ONCE).map(({ id, price, cost, barcode, category_id, is_active }) =>
+        supabase.from('products').update({ price, cost, barcode, category_id, is_active }).eq('id', id)
+      )
+    )
+    for (const { error } of results) {
+      if (error) errors.push(saveError(error))
+      else updated++
+    }
   }
 
   revalidatePath('/products')

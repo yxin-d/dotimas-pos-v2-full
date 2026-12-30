@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { useCart } from '@/hooks/use-cart'
@@ -17,7 +17,8 @@ import ExpenseModal from './expense-modal'
 import Receipt from './receipt'
 import { formatPeso, formatDate } from '@/lib/utils/currency'
 import { manilaDate } from '@/lib/utils/date'
-import { wordsFilter } from '@/lib/utils/search'
+import { useCatalog, useCatalogSync } from '@/hooks/use-catalog'
+import { allProducts, countByCategory, productsInCategory, searchCatalog } from '@/lib/catalog/catalog'
 import CategoryGrid, { ALL_PRODUCTS, UNCATEGORIZED } from './category-grid'
 import { Search, PowerOff, Scan, Ban, Menu, EyeOff, Lock, ArrowLeft, AlertTriangle, Wallet, X, Receipt as ReceiptIcon, Zap } from 'lucide-react'
 import { toast } from 'sonner'
@@ -35,13 +36,9 @@ interface Props {
 
 export default function PosClient({ session, categories }: Props) {
   const router = useRouter()
-  const [products, setProducts] = useState<Product[]>([])
   // null = category screen (kiosk-style landing). Otherwise a category id,
   // or one of the ALL_PRODUCTS / UNCATEGORIZED sentinels.
   const [activeCategory, setActiveCategory] = useState<string | null>(null)
-  const [categoryCounts, setCategoryCounts] = useState<Record<string, number> | null>(null)
-  const [uncategorizedCount, setUncategorizedCount] = useState(0)
-  const [totalCount, setTotalCount] = useState(0)
   const [search, setSearch] = useState('')
   const searching = search.trim().length > 0
   const searchRef = useRef<HTMLInputElement>(null)
@@ -51,7 +48,6 @@ export default function PosClient({ session, categories }: Props) {
     searchRef.current?.focus()
   }
   const [showInactive, setShowInactive] = useState(false)
-  const [loading, setLoading] = useState(true)
   const [activeModal, setActiveModal] = useState<ActiveModal>(null)
   const [mobileCartOpen, setMobileCartOpen] = useState(false)
   const [navOpen, setNavOpen] = useState(false)
@@ -71,7 +67,6 @@ export default function PosClient({ session, categories }: Props) {
     return localStorage.getItem('pos-auto-receipt') !== 'false'
   })
   const [lastInvoiceId, setLastInvoiceId] = useState<string | null>(null)
-  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
 
   function toggleAutoShowReceipt() {
     setAutoShowReceipt(v => {
@@ -83,77 +78,25 @@ export default function PosClient({ session, categories }: Props) {
 
   const { addItem, items: cartItems, total: cartTotal, itemCount: cartItemCount } = useCart()
 
-  useEffect(() => {
-    supabaseRef.current = createClient()
-  }, [])
+  // The whole catalog is kept in memory, so category counts, lists, search and
+  // scans don't wait on the network. See hooks/use-catalog.ts.
+  useCatalogSync()
+  const index = useCatalog(s => s.index)
+  const catalogError = useCatalog(s => s.error)
 
-  // Per-category product counts for the category cards. One light query
-  // (category_id only) rather than a count per category.
-  useEffect(() => {
-    async function loadCounts() {
-      if (!supabaseRef.current) return
-      let query = supabaseRef.current.from('products').select('category_id')
-      if (!showInactive) query = query.eq('is_active', true)
-      const { data, error } = await query
-      if (error) {
-        console.error(error)
-        return
-      }
-      const next: Record<string, number> = {}
-      let none = 0
-      for (const row of data ?? []) {
-        if (row.category_id) next[row.category_id] = (next[row.category_id] ?? 0) + 1
-        else none += 1
-      }
-      setCategoryCounts(next)
-      setUncategorizedCount(none)
-      setTotalCount((data ?? []).length)
-    }
-    loadCounts()
-  }, [showInactive])
+  const counts = useMemo(() => (index ? countByCategory(index, showInactive) : null), [index, showInactive])
+  const products = useMemo(() => {
+    if (!index) return []
+    // Searching always spans every category, whatever screen you're on.
+    if (searching) return searchCatalog(index, search, showInactive)
+    if (activeCategory === null) return []
+    if (activeCategory === ALL_PRODUCTS) return allProducts(index, showInactive)
+    return productsInCategory(index, activeCategory === UNCATEGORIZED ? null : activeCategory, showInactive)
+  }, [index, searching, search, activeCategory, showInactive])
 
-  useEffect(() => {
-    async function load() {
-      if (!supabaseRef.current) return
-      // On the category screen with nothing typed there is nothing to list.
-      if (!searching && activeCategory === null) {
-        setProducts([])
-        setLoading(false)
-        return
-      }
-      setLoading(true)
-      let query = supabaseRef.current
-        .from('products')
-        .select('*, product_categories(name)')
-        .order('name')
-
-      if (!showInactive) query = query.eq('is_active', true)
-      if (searching) {
-        // Searching always spans every category, whatever screen you're on.
-        // Every typed word must match the name, size or barcode, in any order.
-        const filter = wordsFilter(search, ['name', 'volume', 'barcode'])
-        if (filter) query = query.or(filter)
-      } else if (activeCategory === UNCATEGORIZED) {
-        query = query.is('category_id', null)
-      } else if (activeCategory !== ALL_PRODUCTS) {
-        query = query.eq('category_id', activeCategory)
-      }
-
-      const { data, error } = await query
-      if (error) {
-        console.error(error)
-      } else {
-        setProducts(data ?? [])
-      }
-      setLoading(false)
-    }
-    const t = setTimeout(load, searching ? 250 : 0)
-    return () => clearTimeout(t)
-  }, [activeCategory, search, searching, showInactive])
-
-  // Barcode scanner: exact match on barcode adds straight to cart. The
-  // category screen doesn't keep a product list loaded, so a scan that isn't
-  // in the visible list is looked up directly instead of failing.
+  // Barcode scanner: exact match on barcode adds straight to cart. A barcode
+  // the in-memory catalog doesn't have (e.g. a product just added on another
+  // device) is looked up in the database before giving up.
   const handleScan = useCallback(async (barcode: string) => {
     // A window is open (checkout, void, expense…). Don't change the cart
     // behind it — the scan has already been kept out of whatever field the
@@ -162,13 +105,19 @@ export default function PosClient({ session, categories }: Props) {
       toast.message('Close this window first, then scan the item.')
       return
     }
-    let match: Product | null | undefined = products.find(p => p.barcode === barcode)
-    if (!match && supabaseRef.current) {
-      let query = supabaseRef.current.from('products').select('*').eq('barcode', barcode)
-      if (!showInactive) query = query.eq('is_active', true)
-      const { data, error } = await query.limit(1).maybeSingle()
-      if (error) console.error(error)
+    let match: Product | null | undefined = index?.byBarcode.get(barcode)
+    if (!match) {
+      const { data, error } = await createClient()
+        .from('products').select('*').eq('barcode', barcode).maybeSingle()
+      if (error) {
+        toast.error(`Couldn't look up ${barcode}: ${error.message}`)
+        return
+      }
       match = data as Product | null
+    }
+    if (match && !match.is_active && !showInactive) {
+      toast.error(`${match.name} is inactive. Turn on "Inactive" to sell it.`)
+      return
     }
     if (match) {
       addItem(match)
@@ -176,7 +125,7 @@ export default function PosClient({ session, categories }: Props) {
     } else {
       toast.error(`No product with barcode ${barcode}`)
     }
-  }, [products, addItem, showInactive, activeModal])
+  }, [index, addItem, showInactive, activeModal])
   useBarcodeScanner(handleScan)
 
   // F2 shortcut for the custom-item quick-add
@@ -340,6 +289,21 @@ export default function PosClient({ session, categories }: Props) {
             </button>
           </div>
 
+          {catalogError && (
+            <div className="flex items-center gap-2 px-4 py-2 bg-warning-soft border-b border-border text-xs text-ink-soft shrink-0">
+              <AlertTriangle size={14} className="text-warning shrink-0" />
+              <span className="flex-1">
+                {index ? 'Couldn’t refresh products — prices shown may be out of date.' : 'Couldn’t load products. Check the connection.'}
+              </span>
+              <button
+                onClick={() => useCatalog.getState().refresh({ force: true })}
+                className="font-semibold text-ink underline underline-offset-2"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {staleDay && (
             <div className="flex items-center gap-2 px-4 py-2 bg-warning-soft border-b border-border text-xs text-ink-soft shrink-0">
               <AlertTriangle size={14} className="text-warning shrink-0" />
@@ -375,13 +339,13 @@ export default function PosClient({ session, categories }: Props) {
             {!searching && activeCategory === null ? (
               <CategoryGrid
                 categories={categories}
-                counts={categoryCounts}
-                uncategorizedCount={uncategorizedCount}
-                totalCount={totalCount}
+                counts={counts?.counts ?? null}
+                uncategorizedCount={counts?.uncategorized ?? 0}
+                totalCount={counts?.total ?? 0}
                 onSelect={setActiveCategory}
               />
             ) : (
-              <ProductGrid products={products} loading={loading} onAdd={addItem} />
+              <ProductGrid products={products} loading={index === null && !catalogError} onAdd={addItem} />
             )}
           </div>
         </div>
@@ -425,7 +389,7 @@ export default function PosClient({ session, categories }: Props) {
         />
       )}
       {activeModal === 'customItem' && <CustomItemModal onClose={() => setActiveModal(null)} />}
-      {activeModal === 'void' && <VoidModal onClose={() => setActiveModal(null)} onDone={() => setActiveModal(null)} />}
+      {activeModal === 'void' && <VoidModal onClose={() => setActiveModal(null)} onDone={() => { setActiveModal(null); useCatalog.getState().refresh({ force: true }) }} />}
       {activeModal === 'priceChecker' && <PriceCheckerModal onClose={() => setActiveModal(null)} />}
       {activeModal === 'expense' && (
         <ExpenseModal

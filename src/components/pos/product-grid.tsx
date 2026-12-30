@@ -1,5 +1,6 @@
 'use client'
 
+import { memo, useMemo } from 'react'
 import type { Product } from '@/types/database'
 import { formatPeso } from '@/lib/utils/currency'
 import { Package } from 'lucide-react'
@@ -13,6 +14,15 @@ interface Props {
 }
 
 export default function ProductGrid({ products, loading, onAdd }: Props) {
+  // product id -> qty in the current sale, built once per cart change (every
+  // tile used to re-scan the whole cart by itself).
+  const cartItems = useCart(s => s.items)
+  const qtyInCart = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const i of cartItems) m.set(i.product.id, (m.get(i.product.id) ?? 0) + i.qty)
+    return m
+  }, [cartItems])
+
   if (loading) {
     return (
       <div className="grid grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] gap-3">
@@ -35,7 +45,7 @@ export default function ProductGrid({ products, loading, onAdd }: Props) {
   return (
     <div className="grid grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] gap-3">
       {products.map(product => (
-        <ProductTile key={product.id} product={product} onAdd={onAdd} />
+        <ProductTile key={product.id} product={product} inCart={qtyInCart.get(product.id) ?? 0} onAdd={onAdd} />
       ))}
     </div>
   )
@@ -45,11 +55,9 @@ export default function ProductGrid({ products, loading, onAdd }: Props) {
 // block adding the item to the cart. Inventory counts aren't precise enough
 // to gate a sale on. Inactive products only ever appear here when the
 // "Inactive" toggle is on — they're still fully sellable, just flagged.
-function ProductTile({ product, onAdd }: { product: Product; onAdd: (p: Product) => void }) {
+const ProductTile = memo(function ProductTile({ product, inCart, onAdd }: { product: Product; inCart: number; onAdd: (p: Product) => void }) {
   const outOfStock = product.stocks <= 0
   const lowStock = product.stocks > 0 && product.stocks <= product.low_stock_threshold
-  // how many of this product are already in the current sale
-  const inCart = useCart(s => s.items.reduce((n, i) => (i.product.id === product.id ? n + i.qty : n), 0))
 
   return (
     <button
@@ -83,4 +91,4 @@ function ProductTile({ product, onAdd }: { product: Product; onAdd: (p: Product)
       )}
     </button>
   )
-}
+})
