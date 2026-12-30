@@ -26,7 +26,11 @@ export default function VoidModal({ onClose, onDone }: Props) {
     }
     setLoading(true)
     try {
-      await voidSale(receiptNo.trim(), reason.trim())
+      const { error } = await voidSale(receiptNo.trim(), reason.trim())
+      if (error) {
+        toast.error(error)
+        return
+      }
       toast.success('Sale voided — stock and any credit have been reversed')
       onDone()
     } catch (err) {

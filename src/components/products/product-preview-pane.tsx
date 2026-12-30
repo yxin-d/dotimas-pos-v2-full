@@ -69,11 +69,14 @@ export default function ProductPreviewPane({ mode, product, categories, prefillB
     setSaving(true)
     try {
       const categoryName = categories.find(c => c.id === form.category_id)?.name
-      const saved = mode === 'create'
+      const { product: savedProduct, error } = mode === 'create'
         ? await createProduct(form, categoryName)
         : await updateProduct(product!.id, form)
+      if (error || !savedProduct) {
+        toast.error(error ?? 'Could not save')
+        return
+      }
       toast.success(mode === 'create' ? 'Product created' : 'Saved')
-      const savedProduct = saved as unknown as Product
       const stored = formOf(savedProduct)
       setForm(stored)
       setSavedForm(stored)

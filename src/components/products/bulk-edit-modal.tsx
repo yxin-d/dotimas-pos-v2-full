@@ -39,7 +39,7 @@ export default function BulkEditModal({ products, categories, onClose, onDone }:
     try {
       const result = await batchEditProducts(rows)
       if (result.failed > 0) {
-        toast.error(`${result.updated} saved, ${result.failed} failed`)
+        toast.error(`${result.updated} saved, ${result.failed} failed: ${[...new Set(result.errors)].join('; ')}`)
       } else {
         toast.success(`Saved ${result.updated} product${result.updated === 1 ? '' : 's'}`)
       }

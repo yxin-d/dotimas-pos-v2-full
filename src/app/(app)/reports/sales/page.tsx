@@ -1,8 +1,10 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { fetchAll } from '@/lib/supabase/fetch-all'
 import { formatPeso, formatDate, todayPH } from '@/lib/utils/currency'
+import { toast } from 'sonner'
 import { Search, ChevronDown, ChevronUp, Receipt } from 'lucide-react'
 
 interface InvoiceRow {
@@ -13,6 +15,7 @@ interface InvoiceRow {
   change: number
   payment_method: string
   is_credit: boolean
+  status: 'completed' | 'voided'
   customers: { name: string } | null
   sales: { subtotal: number; category_name: string | null }[] | null
 }
@@ -50,44 +53,37 @@ export default function SalesPage() {
   const [dateTo, setDateTo]         = useState(todayPH())
   const [search, setSearch]         = useState('')
   const [kind, setKind]             = useState<Kind>('all')
-  const [clientReady, setClientReady] = useState(false) // 👈 new state
-  const supabaseRef = useRef<any>(null)
-
-  // ── Initialize Supabase client ──────────────────────────
-  useEffect(() => {
-    supabaseRef.current = createClient()
-    setClientReady(true)
-  }, [])
 
   // ── Fetch invoices ──────────────────────────────────────
   useEffect(() => {
-    if (!clientReady) return
-
-    const fetchInvoices = async () => {
+    let cancelled = false
+    async function fetchInvoices() {
       setLoading(true)
+      const supabase = createClient()
       try {
-        const { data, error } = await supabaseRef.current
-          .from('sale_invoice')
-          .select('*, customers(name), sales(subtotal, category_name)')
-          .gte('created_at', `${dateFrom}T00:00:00+08:00`)
-          .lte('created_at', `${dateTo}T23:59:59.999+08:00`)
-          .order('created_at', { ascending: false })
-
-        if (error) {
-          console.error('Invoice fetch error:', error.message)
-          // Optionally toast error
-        } else {
-          setInvoices((data ?? []) as InvoiceRow[])
-        }
+        const rows = await fetchAll<InvoiceRow>((from, to) =>
+          supabase
+            .from('sale_invoice')
+            .select('*, customers(name), sales(subtotal, category_name)')
+            .gte('created_at', `${dateFrom}T00:00:00+08:00`)
+            .lte('created_at', `${dateTo}T23:59:59.999+08:00`)
+            .order('created_at', { ascending: false })
+            .order('id')
+            .range(from, to)
+        )
+        if (!cancelled) setInvoices(rows)
       } catch (err) {
-        console.error('Invoice fetch exception:', err)
+        if (!cancelled) {
+          setInvoices([])
+          toast.error(`Couldn't load sales: ${err instanceof Error ? err.message : 'unknown error'}`)
+        }
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
-
     fetchInvoices()
-  }, [dateFrom, dateTo, clientReady])
+    return () => { cancelled = true }
+  }, [dateFrom, dateTo])
 
   // ── Toggle expand + fetch line items ────────────────────
   async function toggleExpand(invoiceId: string) {
@@ -98,19 +94,13 @@ export default function SalesPage() {
     setExpanded(invoiceId)
 
     // Only fetch if we haven't already
-    if (!lines[invoiceId] && clientReady) {
-      try {
-        const { data, error } = await supabaseRef.current
-          .from('sales')
-          .select('*')
-          .eq('invoice_id', invoiceId)
-
-        if (!error && data) {
-          setLines(prev => ({ ...prev, [invoiceId]: data ?? [] }))
-        }
-      } catch (err) {
-        console.error('Failed to fetch line items:', err)
-      }
+    if (!lines[invoiceId]) {
+      const { data, error } = await createClient()
+        .from('sales')
+        .select('*')
+        .eq('invoice_id', invoiceId)
+      if (error) toast.error(`Couldn't load the items: ${error.message}`)
+      else setLines(prev => ({ ...prev, [invoiceId]: data ?? [] }))
     }
   }
 
@@ -123,8 +113,10 @@ export default function SalesPage() {
     : invoices
 
   const splits = new Map(searched.map(i => [i.id, splitOf(i)]))
-  const mealsTotal = searched.reduce((s, i) => s + splits.get(i.id)!.meals, 0)
-  const storeTotal = searched.reduce((s, i) => s + splits.get(i.id)!.store, 0)
+  // Voided sales stay in the list (tagged) but never count towards a total.
+  const counted = searched.filter(i => i.status === 'completed')
+  const mealsTotal = counted.reduce((s, i) => s + splits.get(i.id)!.meals, 0)
+  const storeTotal = counted.reduce((s, i) => s + splits.get(i.id)!.store, 0)
 
   // Meals / Store filter: sales that include at least one line of that kind
   const filtered = kind === 'all'
@@ -133,8 +125,10 @@ export default function SalesPage() {
 
   const totalSales  = kind === 'meals' ? mealsTotal
                     : kind === 'store' ? storeTotal
-                    : filtered.reduce((s, i) => s + i.total_amount, 0)
-  const creditCount = filtered.filter(i => i.is_credit).length
+                    : counted.reduce((s, i) => s + i.total_amount, 0)
+  const completed   = filtered.filter(i => i.status === 'completed')
+  const voidedCount = filtered.length - completed.length
+  const creditCount = completed.filter(i => i.is_credit).length
 
   return (
     <div className="p-6 max-w-5xl mx-auto">
@@ -143,7 +137,7 @@ export default function SalesPage() {
         <div>
           <h1 className="text-xl font-bold text-ink">Sales history</h1>
           <p className="text-xs text-ink-faint mt-0.5">
-            {filtered.length} invoices · {formatPeso(totalSales)} {kind === 'all' ? 'total' : kind === 'meals' ? 'from meals' : 'from store items'}
+            {completed.length} invoices · {formatPeso(totalSales)} {kind === 'all' ? 'total' : kind === 'meals' ? 'from meals' : 'from store items'}
           </p>
         </div>
       </div>
@@ -190,8 +184,9 @@ export default function SalesPage() {
           <Chip label="Total sales" value={formatPeso(mealsTotal + storeTotal)} />
           <Chip label="Meals" value={formatPeso(mealsTotal)} highlight={kind === 'meals'} />
           <Chip label="Store items" value={formatPeso(storeTotal)} highlight={kind === 'store'} />
-          <Chip label="Transactions" value={String(filtered.length)} />
+          <Chip label="Transactions" value={String(completed.length)} />
           {creditCount > 0 && <Chip label="On credit" value={String(creditCount)} accent />}
+          {voidedCount > 0 && <Chip label="Voided (not counted)" value={String(voidedCount)} />}
         </div>
       )}
 
@@ -218,6 +213,11 @@ export default function SalesPage() {
                       <span className="text-xs tabular font-mono text-ink-faint">
                         #{inv.id.slice(0, 8).toUpperCase()}
                       </span>
+                      {inv.status === 'voided' && (
+                        <span className="text-[0.625rem] font-bold bg-danger-soft text-danger px-1.5 py-0.5 rounded-full">
+                          VOIDED
+                        </span>
+                      )}
                       <KindTag split={splits.get(inv.id)!} />
                       {inv.is_credit && (
                         <span className="text-[0.625rem] font-bold bg-gold-soft text-gold px-1.5 py-0.5 rounded-full">
@@ -237,7 +237,7 @@ export default function SalesPage() {
                       {inv.customers?.name && ` · ${inv.customers.name}`}
                     </p>
                   </div>
-                  <span className="tabular font-bold text-ink text-sm shrink-0">
+                  <span className={`tabular font-bold text-sm shrink-0 ${inv.status === 'voided' ? 'text-ink-faint line-through' : 'text-ink'}`}>
                     {formatPeso(inv.total_amount)}
                   </span>
                   {expanded === inv.id ? <ChevronUp size={14} className="text-ink-faint shrink-0" /> : <ChevronDown size={14} className="text-ink-faint shrink-0" />}

@@ -5,7 +5,8 @@ import { toast } from 'sonner'
 import { X, Plus, Trash2, UserCircle2 } from 'lucide-react'
 import { useCart } from '@/hooks/use-cart'
 import { formatPeso } from '@/lib/utils/currency'
-import { completeSale } from '@/src/app/(app)/pos/action'
+import { submitSale } from '@/lib/sales/submit-sale'
+import { useCatalog } from '@/hooks/use-catalog'
 import type { Customer, PaymentMethod } from '@/types/database'
 import CustomerPicker from './customer-picker'
 import { DecimalInput } from '@/src/components/ui/number-input'
@@ -73,7 +74,10 @@ export default function CheckoutModal({ onClose, onComplete }: Props) {
         product_id: isCustom ? null : i.product.id,
         product_name: i.product.name,
         qty: i.qty,
-        custom_price: isCustom ? (i.customPrice ?? 0) : (i.customPrice ?? null),
+        // Always send the price shown on screen. Otherwise a price edited on
+        // another device mid-sale makes the recorded total differ from what
+        // the customer was charged.
+        custom_price: i.customPrice ?? i.product.price,
       }
     })
   }
@@ -100,7 +104,7 @@ export default function CheckoutModal({ onClose, onComplete }: Props) {
 
     setLoading(true)
     try {
-      const { invoiceId: savedId, error } = await completeSale({
+      const { invoiceId: savedId, error } = await submitSale({
         customerId: customer?.id ?? null,
         isCredit,
         payments,
@@ -112,6 +116,11 @@ export default function CheckoutModal({ onClose, onComplete }: Props) {
         return
       }
       toast.success('Sale complete')
+      useCatalog.getState().applySold(
+        items
+          .filter(i => !i.product.id.startsWith('__custom__'))
+          .map(i => ({ productId: i.product.id, qty: i.qty }))
+      )
       clearCart()
       onComplete(savedId)
     } catch (err) {
